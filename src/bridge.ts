@@ -44,6 +44,9 @@ export const FEISHU_CHANNEL_INSTRUCTIONS: ChannelInstructions = {
 const DEFAULT_STREAM_THROTTLE_MS = 800;
 const DEFAULT_MAX_DEDUP_IDS = 1024;
 const MAX_ERROR_LOG_LEN = 300;
+const MAX_PENDING_ATTACHMENTS = 10;
+const MAX_ATTACHMENT_MESSAGE_IDS = 1024;
+const ATTACHMENT_TTL_MS = 30 * 60 * 1000;
 
 function errorLogData(err: unknown): Record<string, string | number | boolean> {
   const raw = err instanceof Error ? err.message : String(err);
@@ -99,6 +102,17 @@ interface ApprovalCardState {
 
 interface QuestionCardState {
   messageId: string;
+  chatId: string;
+}
+
+interface GroupAttachment {
+  savedPath: string;
+  filename: string;
+  mimeType: string;
+  messageId: string;
+  kind: "file" | "image";
+  savedAt: number;
+  chatKey: string;
   chatId: string;
 }
 
@@ -392,7 +406,12 @@ export class FeishuBridge {
   private readonly turns = new Map<string, TurnPreviewState>();
   private readonly approvalCards = new Map<string, ApprovalCardState>();
   private readonly questionCards = new Map<string, QuestionCardState>();
+  private readonly activeReactions = new Map<string, { messageId: string; reactionId: string }>();
   private readonly lastInboundMessageId = new Map<string, string>();
+  private readonly pendingAttachments = new Map<string, GroupAttachment[]>();
+  private readonly attachmentsByMessageId = new Map<string, GroupAttachment>();
+  private readonly groupMessageChains = new Map<string, Promise<void>>();
+  private botOpenIdQuery?: Promise<string | undefined>;
   private readonly unsubscribe: () => void;
 
   constructor(
@@ -419,6 +438,50 @@ export class FeishuBridge {
       if (turn.timer) clearTimeout(turn.timer);
     }
     this.turns.clear();
+    for (const chatKey of [...this.activeReactions.keys()]) {
+      void this.clearTurnReaction(chatKey);
+    }
+    this.pendingAttachments.clear();
+    this.attachmentsByMessageId.clear();
+    this.groupMessageChains.clear();
+  }
+
+  private async removeReactionSafely(messageId: string, reactionId: string): Promise<void> {
+    if (!this.feishu.removeReaction) return;
+    try {
+      await this.feishu.removeReaction(messageId, reactionId);
+    } catch (err) {
+      this.report("feishu_reaction_failed", errorLogData(err));
+    }
+  }
+
+  private clearTurnReaction(chatKey: string): Promise<void> {
+    const rec = this.activeReactions.get(chatKey);
+    if (!rec) return Promise.resolve();
+    this.activeReactions.delete(chatKey);
+    return this.removeReactionSafely(rec.messageId, rec.reactionId);
+  }
+
+  private async addTurnReaction(chatKey: string, state: TurnPreviewState, messageId: string): Promise<void> {
+    if (!this.feishu.addReaction) return;
+    let reactionId: string | undefined;
+    try {
+      reactionId = await this.feishu.addReaction(messageId, "Typing");
+    } catch (err) {
+      this.report("feishu_reaction_failed", errorLogData(err));
+      return;
+    }
+    if (!reactionId) return;
+    // If turn-end or dispose already superseded this turn before addReaction resolved, clean up immediately.
+    if (this.turns.get(chatKey) !== state) {
+      await this.removeReactionSafely(messageId, reactionId);
+      return;
+    }
+    const previous = this.activeReactions.get(chatKey);
+    this.activeReactions.set(chatKey, { messageId, reactionId });
+    if (previous) {
+      await this.removeReactionSafely(previous.messageId, previous.reactionId);
+    }
   }
 
   private isAllowed(openId: string | undefined): boolean {
@@ -489,14 +552,20 @@ export class FeishuBridge {
         if (!target) return;
         const previous = this.turns.get(event.chatKey);
         if (previous?.timer) clearTimeout(previous.timer);
-        this.turns.set(event.chatKey, {
+        void this.clearTurnReaction(event.chatKey);
+        const replyToMessageId = this.lastInboundMessageId.get(event.chatKey);
+        const state: TurnPreviewState = {
           chatId: target.chatId,
-          replyToMessageId: this.lastInboundMessageId.get(event.chatKey),
+          replyToMessageId,
           lastSentText: "",
           lastSentAt: 0,
           latestText: "",
           sendChain: Promise.resolve(),
-        });
+        };
+        this.turns.set(event.chatKey, state);
+        if (replyToMessageId) {
+          void this.addTurnReaction(event.chatKey, state, replyToMessageId);
+        }
         return;
       }
       case "turn-update": {
@@ -524,6 +593,7 @@ export class FeishuBridge {
           state.timer = undefined;
         }
         this.turns.delete(event.chatKey);
+        void this.clearTurnReaction(event.chatKey);
 
         const parsed = parseAgentOutput(turnText(event.turn));
         let finalText = redactSecrets(parsed.outbound.text.trim());
@@ -664,7 +734,7 @@ export class FeishuBridge {
       return;
     }
 
-    const threadId = message.rootId || message.threadId;
+    const threadId = message.threadId;
     let chatKey: string;
     try {
       chatKey = encodeFeishuChatKey(message.chatId, threadId);
@@ -673,63 +743,188 @@ export class FeishuBridge {
       return;
     }
 
-    this.lastInboundMessageId.set(chatKey, message.messageId);
+    if (message.chatType !== "group") {
+      await this.processMessage(chatKey, message);
+      return;
+    }
 
+    // WS callbacks can overlap. A following question must wait for preceding downloads,
+    // including replies whose thread gives them a different chatKey in the same group.
+    const previous = this.groupMessageChains.get(message.chatId) ?? Promise.resolve();
+    const current = previous.catch(() => {}).then(() => this.processMessage(chatKey, message));
+    this.groupMessageChains.set(message.chatId, current);
     try {
+      await current;
+    } finally {
+      if (this.groupMessageChains.get(message.chatId) === current) {
+        this.groupMessageChains.delete(message.chatId);
+      }
+    }
+  }
+
+  private async isBotMentioned(message: FeishuInboundMessage): Promise<boolean> {
+    this.botOpenIdQuery ??= Promise.resolve()
+      .then(() => this.feishu.getBotOpenId?.())
+      .catch(() => {
+        this.report("feishu_bot_identity_unavailable");
+        return undefined;
+      });
+    const botOpenId = await this.botOpenIdQuery;
+    return botOpenId
+      ? Boolean(message.mentions?.some(mention => mention.openId === botOpenId))
+      : Boolean(message.mentions?.length);
+  }
+
+  private pruneAttachments(now = Date.now()): void {
+    for (const [messageId, attachment] of this.attachmentsByMessageId) {
+      if (now - attachment.savedAt >= ATTACHMENT_TTL_MS) this.attachmentsByMessageId.delete(messageId);
+    }
+    while (this.attachmentsByMessageId.size > MAX_ATTACHMENT_MESSAGE_IDS) {
+      const oldest = this.attachmentsByMessageId.keys().next().value!;
+      this.attachmentsByMessageId.delete(oldest);
+    }
+    for (const [chatKey, attachments] of this.pendingAttachments) {
+      const retained = attachments.filter(item => this.attachmentsByMessageId.has(item.messageId))
+        .slice(-MAX_PENDING_ATTACHMENTS);
+      if (retained.length) this.pendingAttachments.set(chatKey, retained);
+      else this.pendingAttachments.delete(chatKey);
+    }
+  }
+
+  private async resolveQuotedAttachment(chatKey: string, message: FeishuInboundMessage): Promise<GroupAttachment | undefined> {
+    this.pruneAttachments();
+    const referenceIds = [...new Set([message.parentId, message.rootId].filter((id): id is string => Boolean(id)))];
+    // Prefer an existing local reference before making any API calls.
+    for (const referenceId of referenceIds) {
+      const cached = this.attachmentsByMessageId.get(referenceId);
+      if (cached?.chatId === message.chatId) return cached;
+    }
+    for (const referenceId of referenceIds) {
+      // A known attachment from another chat must never be reused or downloaded here.
+      if (this.attachmentsByMessageId.has(referenceId)) continue;
+      try {
+        const quoted = await this.feishu.getMessage?.(referenceId);
+        if (!quoted || (quoted.chatId && quoted.chatId !== message.chatId)) continue;
+        if (quoted.messageType !== "file" && quoted.messageType !== "image") continue;
+        const kind = quoted.messageType;
+        const parsed = safeJsonParse<ParsedFileContent & ParsedImageContent>(quoted.content);
+        const fileKey = (kind === "image" ? parsed?.image_key : parsed?.file_key)?.trim();
+        if (!fileKey) continue;
+        const filename = kind === "image" ? `${fileKey}.png` : parsed?.file_name?.trim() || `${fileKey}.bin`;
+        const mimeType = kind === "image" ? inferImageMimeType(filename) : inferFileMimeType(filename);
+        const data = await this.feishu.downloadMessageResource(quoted.messageId, fileKey, kind);
+        const savedPath = saveUpload(this.manager.outboundBaseCwd(chatKey), filename, data, CORE_UPLOAD_DIR_NAME);
+        const attachment: GroupAttachment = {
+          savedPath, filename, mimeType, messageId: quoted.messageId, kind,
+          savedAt: Date.now(), chatKey, chatId: message.chatId,
+        };
+        this.attachmentsByMessageId.set(quoted.messageId, attachment);
+        // Keep the lookup ID too, in case the API returned a canonical message ID.
+        this.attachmentsByMessageId.set(referenceId, attachment);
+        this.pruneAttachments();
+        this.report("feishu_quoted_attachment_saved", { messageType: kind, chatKey: redactSecrets(chatKey) });
+        return attachment;
+      } catch (err) {
+        this.report("feishu_quoted_message_fetch_failed", errorLogData(err));
+      }
+    }
+    return undefined;
+  }
+
+  private consumeGroupAttachments(chatKey: string, referenced?: GroupAttachment): GroupAttachment[] {
+    const pending = (this.pendingAttachments.get(chatKey) ?? []).filter(item => item !== referenced);
+    const attachments = [
+      ...(referenced ? [referenced] : []),
+      ...pending.slice(-(MAX_PENDING_ATTACHMENTS - (referenced ? 1 : 0))),
+    ];
+    const consumed = new Set(attachments.map(item => item.messageId));
+    for (const key of new Set(attachments.map(item => item.chatKey))) {
+      const remaining = (this.pendingAttachments.get(key) ?? []).filter(item => !consumed.has(item.messageId));
+      if (remaining.length) this.pendingAttachments.set(key, remaining);
+      else this.pendingAttachments.delete(key);
+    }
+    // Keep bounded message references so an explicit later reply can reuse a consumed file.
+    return attachments;
+  }
+
+  private async processMessage(chatKey: string, message: FeishuInboundMessage): Promise<void> {
+    const isGroup = message.chatType === "group";
+    let canReply = !isGroup;
+    try {
+      if (isGroup) this.pruneAttachments();
+      if (message.messageType === "file" || message.messageType === "image") {
+        const kind = message.messageType;
+        const parsed = safeJsonParse<ParsedFileContent & ParsedImageContent>(message.content);
+        const fileKey = (kind === "image" ? parsed?.image_key : parsed?.file_key)?.trim();
+        if (!fileKey) return;
+        const filename = kind === "image" ? `${fileKey}.png` : parsed?.file_name?.trim() || `${fileKey}.bin`;
+        const mimeType = kind === "image" ? inferImageMimeType(filename) : inferFileMimeType(filename);
+        const data = await this.feishu.downloadMessageResource(message.messageId, fileKey, kind);
+
+        if (isGroup) {
+          const savedPath = saveUpload(this.manager.outboundBaseCwd(chatKey), filename, data, CORE_UPLOAD_DIR_NAME);
+          const attachment: GroupAttachment = {
+            savedPath, filename, mimeType, messageId: message.messageId, kind,
+            savedAt: Date.now(), chatKey, chatId: message.chatId,
+          };
+          this.attachmentsByMessageId.set(message.messageId, attachment);
+          this.pendingAttachments.set(chatKey, [...(this.pendingAttachments.get(chatKey) ?? []), attachment]);
+          this.pruneAttachments();
+          this.report("feishu_group_attachment_saved", { messageType: kind, chatKey: redactSecrets(chatKey) });
+          return;
+        }
+
+        this.lastInboundMessageId.set(chatKey, message.messageId);
+        const batch: InboundBatch = kind === "image"
+          ? {
+            images: [{ data, mimeType }], documents: [],
+            text: `Saved attachment: ${saveUpload(this.manager.outboundBaseCwd(chatKey), filename, data, CORE_UPLOAD_DIR_NAME)}`,
+          }
+          // Core submitBatch saves documents itself; do not save the same file twice.
+          : { images: [], documents: [{ data, name: filename, mimeType }] };
+        await this.manager.submitBatch(chatKey, batch);
+        return;
+      }
+
+      if (message.messageType !== "text") {
+        this.report("feishu_unsupported_message_type", {
+          messageType: redactSecrets(message.messageType),
+          chatType: redactSecrets(message.chatType ?? "unknown"),
+        });
+      }
+      canReply = !isGroup || await this.isBotMentioned(message);
+      if (!canReply) return;
+      this.lastInboundMessageId.set(chatKey, message.messageId);
+
       if (message.messageType === "text") {
         const parsed = safeJsonParse<ParsedTextContent>(message.content);
         const text = stripMentions(parsed?.text ?? "", message.mentions);
         if (!text) return;
-        await this.handleTextMessage(chatKey, message.chatId, message.messageId, text);
+        await this.handleTextMessage(chatKey, message.chatId, message.messageId, text, message);
         return;
       }
 
-      if (message.messageType === "image") {
-        const parsed = safeJsonParse<ParsedImageContent>(message.content);
-        const fileKey = parsed?.image_key?.trim();
-        if (!fileKey) return;
-        const data = await this.feishu.downloadMessageResource(message.messageId, fileKey, "image");
-        const filename = `${fileKey}.png`;
-        const cwd = this.manager.outboundBaseCwd(chatKey);
-        const savedPath = saveUpload(cwd, filename, data, CORE_UPLOAD_DIR_NAME);
-        const batch: InboundBatch = {
-          images: [{ data, mimeType: inferImageMimeType(filename) }],
-          documents: [],
-          text: `Saved attachment: ${savedPath}`,
-        };
-        await this.manager.submitBatch(chatKey, batch);
-        return;
-      }
-
-      if (message.messageType === "file") {
-        const parsed = safeJsonParse<ParsedFileContent>(message.content);
-        const fileKey = parsed?.file_key?.trim();
-        if (!fileKey) return;
-        const filename = parsed?.file_name?.trim() || `${fileKey}.bin`;
-        const data = await this.feishu.downloadMessageResource(message.messageId, fileKey, "file");
-        const cwd = this.manager.outboundBaseCwd(chatKey);
-        const savedPath = saveUpload(cwd, filename, data, CORE_UPLOAD_DIR_NAME);
-        const batch: InboundBatch = {
-          images: [],
-          documents: [{ data, name: filename, mimeType: inferFileMimeType(filename) }],
-          text: `Saved attachment: ${savedPath}`,
-        };
-        await this.manager.submitBatch(chatKey, batch);
-        return;
-      }
-
-      await this.safeSendText(
-        message.chatId,
-        `Unsupported message type: ${message.messageType}`,
-        message.messageId,
-      );
+      await this.safeSendText(message.chatId, `Unsupported message type: ${message.messageType}`, message.messageId);
     } catch (err) {
+      const code = isRecord(err) && (typeof err.code === "string" || typeof err.code === "number")
+        ? String(err.code)
+        : undefined;
+      if (code === "turnBusy") {
+        this.report("feishu_turn_busy", errorLogData(err));
+        if (canReply) {
+          await this.safeSendText(
+            message.chatId,
+            "正在处理上一条消息，请稍候再发。",
+            message.messageId,
+          ).catch(() => {});
+        }
+        return;
+      }
       this.report("feishu_message_failed", errorLogData(err));
-      await this.safeSendText(
-        message.chatId,
-        "Sorry, failed to process your message.",
-        message.messageId,
-      ).catch(() => {});
+      if (canReply) {
+        await this.safeSendText(message.chatId, "Sorry, failed to process your message.", message.messageId)
+          .catch(() => {});
+      }
     }
   }
 
@@ -738,6 +933,7 @@ export class FeishuBridge {
     chatId: string,
     messageId: string,
     text: string,
+    message: FeishuInboundMessage,
   ): Promise<void> {
     if (text.startsWith("/")) {
       const handled = await this.handleCommand(chatKey, chatId, messageId, text);
@@ -749,6 +945,14 @@ export class FeishuBridge {
       return;
     }
 
+    const referenced = await this.resolveQuotedAttachment(chatKey, message);
+    const attachments = message.chatType === "group"
+      ? this.consumeGroupAttachments(chatKey, referenced)
+      : referenced ? [referenced] : [];
+    if (attachments.length) {
+      const paths = attachments.map(item => `- ${JSON.stringify(item.filename)}: ${item.savedPath}`);
+      text = `[Attached group file(s) saved locally:]\n${paths.join("\n")}\n\n${text}`;
+    }
     await this.manager.prompt(chatKey, text);
   }
 

@@ -16,11 +16,19 @@ export interface FeishuInboundMessage {
   chatId: string;
   chatType?: string;
   rootId?: string;
+  parentId?: string;
   threadId?: string;
   senderOpenId?: string;
   messageType: string;
   content: string;
   mentions?: FeishuMention[];
+}
+
+export interface FeishuFetchedMessage {
+  messageId: string;
+  messageType: string;
+  content: string;
+  chatId?: string;
 }
 
 export interface FeishuCardAction {
@@ -45,6 +53,10 @@ export interface FeishuEventHandlers {
 }
 
 export interface FeishuClient {
+  getBotOpenId?(): Promise<string | undefined>;
+  getMessage?(messageId: string): Promise<FeishuFetchedMessage | undefined>;
+  addReaction?(messageId: string, emojiType?: string): Promise<string | undefined>;
+  removeReaction?(messageId: string, reactionId: string): Promise<void>;
   sendText(chatId: string, text: string, replyToMessageId?: string): Promise<string>;
   updateText(messageId: string, text: string): Promise<void>;
   sendCard(chatId: string, card: FeishuCard, replyToMessageId?: string): Promise<string>;
@@ -114,6 +126,7 @@ interface RawMessageReceiveEvent {
     chat_id: string;
     chat_type?: string;
     root_id?: string;
+    parent_id?: string;
     thread_id?: string;
     message_type: string;
     content: string;
@@ -148,6 +161,7 @@ export class LarkFeishuClient implements FeishuClient {
   private readonly api: Client;
   private readonly wsClient: WSClient;
   private stopped = false;
+  private botOpenIdQuery?: Promise<string | undefined>;
 
   constructor(private readonly options: { appId: string; appSecret: string; domain?: FeishuDomain }) {
     const domain = toSdkDomain(options.domain ?? "feishu");
@@ -161,6 +175,29 @@ export class LarkFeishuClient implements FeishuClient {
       appSecret: options.appSecret,
       domain,
     });
+  }
+
+  getBotOpenId(): Promise<string | undefined> {
+    this.botOpenIdQuery ??= (async () => {
+      try {
+        const response = await this.api.request<{ code?: number; bot?: { open_id?: string } }>({
+          url: "/open-apis/bot/v3/info",
+          method: "GET",
+          timeout: 10_000,
+        });
+        const openId = response.bot?.open_id?.trim();
+        if ((response.code === undefined || response.code === 0) && openId) return openId;
+      } catch {
+        // Never log SDK error payloads: they may contain credentials or request headers.
+      }
+      console.error(JSON.stringify({
+        ts: new Date().toISOString(),
+        event: "feishu_bot_identity_unavailable",
+        warning: "Bot identity lookup failed; group replies will require any mention.",
+      }));
+      return undefined;
+    })();
+    return this.botOpenIdQuery;
   }
 
   private async postMessage(
@@ -218,6 +255,32 @@ export class LarkFeishuClient implements FeishuClient {
       data: {
         content: JSON.stringify(safeCard),
       },
+    });
+  }
+
+  async getMessage(messageId: string): Promise<FeishuFetchedMessage | undefined> {
+    const response = await this.api.im.message.get({ path: { message_id: messageId } });
+    const item = response?.data?.items?.[0];
+    if (!item?.msg_type) return undefined;
+    return {
+      messageId: item.message_id ?? messageId,
+      messageType: item.msg_type,
+      content: item.body?.content ?? "",
+      chatId: item.chat_id,
+    };
+  }
+
+  async addReaction(messageId: string, emojiType = "Typing"): Promise<string | undefined> {
+    const response = await this.api.im.messageReaction.create({
+      path: { message_id: messageId },
+      data: { reaction_type: { emoji_type: emojiType } },
+    });
+    return response?.data?.reaction_id;
+  }
+
+  async removeReaction(messageId: string, reactionId: string): Promise<void> {
+    await this.api.im.messageReaction.delete({
+      path: { message_id: messageId, reaction_id: reactionId },
     });
   }
 
@@ -285,6 +348,7 @@ export class LarkFeishuClient implements FeishuClient {
 
   async start(handlers: FeishuEventHandlers): Promise<void> {
     this.stopped = false;
+    await this.getBotOpenId();
     const dispatcher = new EventDispatcher({}).register({
       "im.message.receive_v1": async (data: RawMessageReceiveEvent) => {
         const message = data.message;
@@ -293,6 +357,7 @@ export class LarkFeishuClient implements FeishuClient {
           chatId: message.chat_id,
           chatType: message.chat_type,
           rootId: message.root_id,
+          parentId: message.parent_id,
           threadId: message.thread_id,
           senderOpenId: data.sender.sender_id?.open_id,
           messageType: message.message_type,
